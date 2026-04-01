@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
 using System.Net.WebSockets;
+using System.Threading;
 using Netina.Stomp.Client.Interfaces;
 using Netina.Stomp.Client.Messages;
 using Netina.Stomp.Client.Utils;
@@ -12,6 +13,8 @@ using Websocket.Client.Models;
 
 namespace Netina.Stomp.Client
 {
+    public delegate Task StompUnsubscribeCallback();
+
     public class StompClient : IStompClient
     {
         public event EventHandler<StompMessage> OnConnect;
@@ -27,6 +30,7 @@ namespace Netina.Stomp.Client
         private readonly StompMessageSerializer _stompSerializer = new StompMessageSerializer();
         private readonly IDictionary<string, EventHandler<StompMessage>> _subscribers = new Dictionary<string, EventHandler<StompMessage>>();
         private readonly IDictionary<string, string> _connectingHeaders = new Dictionary<string, string>();
+        private int _subscriptionIdSequence;
 
         /// <summary>
         /// StompClient Ctor
@@ -120,21 +124,40 @@ namespace Netina.Stomp.Client
             await _socket.SendInstant(_stompSerializer.Serialize(connectMessage));
         }
 
-        public async Task SubscribeAsync<T>(string topic, IDictionary<string, string> headers, EventHandler<T> handler)
+        public async Task<StompUnsubscribeCallback> SubscribeAsync<T>(string topic, IDictionary<string, string> headers, EventHandler<T> handler)
         {
-            await SubscribeAsync(topic, headers, (sender, message) => handler(this, JsonConvert.DeserializeObject<T>(message.Body)));
+            return await SubscribeAsync(topic, headers, (sender, message) => handler(this, JsonConvert.DeserializeObject<T>(message.Body)));
         }
 
-        public async Task SubscribeAsync(string topic, IDictionary<string, string> headers, EventHandler<StompMessage> handler)
+        public async Task<StompUnsubscribeCallback> SubscribeAsync(string topic, IDictionary<string, string> headers, EventHandler<StompMessage> handler)
         {
             if (StompState != StompConnectionState.Open)
                 await Reconnect();
 
-            headers.Add("destination", topic);
-            headers.Add("id", $"sub-{_subscribers.Count}");
-            var subscribeMessage = new StompMessage(StompCommand.Subscribe, headers);
+            Dictionary<string, string> headersCopy = new Dictionary<string, string>(headers);
+
+            string subscriptionId = $"sub-{Interlocked.Increment(ref _subscriptionIdSequence)}";
+            headersCopy.Add("destination", topic);
+            headersCopy.Add("id", subscriptionId);
+            var subscribeMessage = new StompMessage(StompCommand.Subscribe, headersCopy);
             await _socket.SendInstant(_stompSerializer.Serialize(subscribeMessage));
             _subscribers.Add(topic, handler);
+
+            return () => UnsubscribeAsync(subscriptionId, topic, headers);
+        }
+
+        private async Task UnsubscribeAsync(string subscriptionId, string topic, IDictionary<string, string> headers) {
+            if (StompState != StompConnectionState.Open) {
+                await Reconnect();
+            }
+
+            Dictionary<string, string> headersCopy = new Dictionary<string, string>(headers);
+
+            headersCopy.Add("destination", topic);
+            headersCopy.Add("id", subscriptionId);
+
+            await _socket.SendInstant(_stompSerializer.Serialize(new StompMessage(StompCommand.Unsubscribe, headersCopy)));
+            _subscribers.Remove(topic);
         }
 
         public async Task AckAsync(string id, string transaction = null)
